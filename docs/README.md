@@ -20,6 +20,9 @@
 
 ## Historical experiments and annotations
 
+- [Frozen-line speaker scoring](frozen-line-speaker-scoring.md) documents the offline CUDA tool
+  for testing acoustic label repair against isolated-track enrollment.
+
 The other documents under `specs/` and `sources/`, along with `PR-*.md`, retain
 research decisions and experiments at the time they were written. Proposed or
 experimental configurations there are not the current release defaults. The Mac
