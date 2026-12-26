@@ -185,14 +185,18 @@ def test_run_transcribe_runs_postprocess_when_enabled(monkeypatch, tmp_path):
     assert called["marker_status"] == "completed"
 
 
-def test_run_transcribe_stamps_craig_recording_metadata_into_marker(monkeypatch, tmp_path):
+@pytest.mark.parametrize("case", ["success", "empty", "replaced", "offline"])
+def test_run_transcribe_stamps_craig_recording_metadata_into_marker(monkeypatch, tmp_path, case):
+    import hashlib
+    from transcriber.postprocess import PostProcessConfig, SummaryReadyConfig
+
     from transcriber import cli as cli_mod
     from transcriber.transcript_pipeline import TranscriptPipelineResult
 
     fake_input = tmp_path / "Session 65.zip"
     fake_input.write_text("dummy", encoding="utf-8")
     (tmp_path / "Session 65.json").write_text(
-        '{"recording_id":"rec-65","preferred_basename":"Session 65"}',
+        '{"recording_id":"Craig65","preferred_basename":"Session 65"}',
         encoding="utf-8",
     )
     transcript_dir = tmp_path / "outputs" / "Session 65"
@@ -207,6 +211,10 @@ def test_run_transcribe_stamps_craig_recording_metadata_into_marker(monkeypatch,
     def fake_save_outputs(**kwargs):
         transcript_path = transcript_dir / "Session 65.txt"
         transcript_path.write_text("Speaker 00 00:00:00 hello world\n", encoding="utf-8")
+        if case == "empty":
+            transcript_path.write_bytes(b"")
+        if case == "replaced":
+            fake_input.write_bytes(b"other")
         return transcript_dir
 
     def fake_transcribe_with_faster_pipeline(*args, **kwargs):
@@ -224,7 +232,17 @@ def test_run_transcribe_stamps_craig_recording_metadata_into_marker(monkeypatch,
         fake_transcribe_with_faster_pipeline,
     )
 
+    target = tmp_path / "state"
+    outbox = tmp_path / "outbox"
+    ready = SummaryReadyConfig(state_target=str(target))
+    if case == "offline":
+        target.write_text("temporarily inaccessible directory")
+    monkeypatch.setattr(cli_mod, "run_postprocess_for_transcript", lambda *_: None)
     cli_mod.run_transcribe(
+        receipt_outbox=outbox,
+        postprocess_config=PostProcessConfig(
+            True, "google", "stub", tmp_path, tmp_path, summary_ready=ready
+        ),
         input_path=str(fake_input),
         backend="faster",
         model_name="tiny",
@@ -240,8 +258,26 @@ def test_run_transcribe_stamps_craig_recording_metadata_into_marker(monkeypatch,
     )
 
     marker = json.loads((transcript_dir / "Session 65.transcribe.json").read_text(encoding="utf-8"))
-    assert marker["recording_id"] == "rec-65"
+    assert marker["recording_id"] == "Craig65"
     assert marker["title"] == "Session 65"
+    name = "Craig65.transcribed.json"
+    if case in ("empty", "replaced"):
+        assert not (target / name).exists()
+        assert not (outbox / name).exists()
+        return
+    if case == "offline":
+        assert (outbox / name).exists()
+        target.unlink()
+        cli_mod.deliver_transcription_receipts(outbox, ready)
+    proof = json.loads((target / name).read_text())
+    assert not (outbox / name).exists()
+    assert proof["recording_id"] == "Craig65"
+    assert proof["status"] == "transcribed"
+    assert proof["audio_sha256"] == hashlib.sha256(b"dummy").hexdigest()
+    transcript = (transcript_dir / "Session 65.txt").read_bytes()
+    assert proof["transcript_sha256"] == hashlib.sha256(transcript).hexdigest()
+    assert proof["transcript_bytes"] == len(transcript)
+    assert proof["completed_at"] == marker["generated_at"]
 
 
 def test_run_transcribe_skips_postprocess_for_non_session_transcript(monkeypatch, tmp_path):
