@@ -310,6 +310,7 @@ def test_run_postprocess_for_transcript_backfills_drive_uploaded_receipt_from_au
         transcript_path,
         "completed",
         input_path=str(source_zip),
+        input_manifest_path=str(incoming_dir / "Session 66.json"),
         recording_id="rec-66",
         title="Session 66",
     )
@@ -380,6 +381,7 @@ def test_run_postprocess_for_transcript_backfills_drive_uploaded_receipt_from_au
     copied_audio = audio_dir / "Session 66.zip"
     assert copied_audio.read_bytes() == b"zip-bytes-66"
     assert captured["audio_path"] == copied_audio
+    assert not (audio_dir / "Session 66.json").exists()
 
     drive_receipt = json.loads(
         (state_dir / "rec-66.drive-uploaded.json").read_text(encoding="utf-8")

@@ -1142,7 +1142,14 @@ def _recording_marker_candidates(marker_payload: dict[str, Any], suffix: str) ->
     candidates: list[Path] = []
     manifest_path_raw = str(marker_payload.get("input_manifest_path") or "").strip()
     if manifest_path_raw:
-        candidates.append(Path(manifest_path_raw).expanduser())
+        manifest_path = Path(manifest_path_raw).expanduser()
+        if suffix == ".json":
+            candidates.append(manifest_path)
+            candidates.extend(_candidate_processed_bundle_paths(manifest_path))
+        else:
+            companion_path = manifest_path.with_suffix(suffix)
+            candidates.append(companion_path)
+            candidates.extend(_candidate_processed_bundle_paths(companion_path))
 
     input_path_raw = str(marker_payload.get("input_path") or "").strip()
     if input_path_raw:
@@ -1452,6 +1459,23 @@ def _write_state_receipt_payload(
     temp_receipt = state_dir / f".{receipt_name}.tmp.{os.getpid()}"
     temp_receipt.write_text(payload_text, encoding="utf-8")
     os.replace(temp_receipt, state_dir / receipt_name)
+
+
+def deliver_transcription_receipts(outbox: Path, destination: SummaryReadyConfig) -> None:
+    """Forward completed transcripts independently of any later summary or archive work."""
+    for path in outbox.glob("*.transcribed.json"):
+        try:
+            payload = json.loads(path.read_text(encoding="utf-8"))
+            if (
+                not re.fullmatch(r"[A-Za-z0-9]+\.transcribed\.json", path.name)
+                or not isinstance(payload, dict)
+                or payload.get("recording_id") != path.name.split(".")[0]
+            ):
+                raise ValueError("Invalid transcription receipt")
+            _write_state_receipt_payload(destination, receipt_name=path.name, payload=payload)
+            path.unlink()
+        except (ValueError, OSError, subprocess.SubprocessError) as exc:
+            logger.warning("Craig receipt still queued (%s)", type(exc).__name__)
 
 
 def _safe_drivefs_name(value: str, *, fallback: str) -> str:
