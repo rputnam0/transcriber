@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import sys
 import logging
@@ -32,6 +33,7 @@ from .postprocess import (
     PostProcessConfig,
     SplitSessionPendingError,
     can_postprocess_transcript,
+    deliver_transcription_receipts,
     expected_completion_marker_path,
     resolve_postprocess_config,
     run_postprocess_for_transcript,
@@ -1777,6 +1779,14 @@ def run_speaker_bank_training(
     cleanup_tmp(tmp_root)
 
 
+def _archive_sha256(source: Path) -> str:
+    digest = hashlib.sha256()
+    with source.open("rb") as stream:
+        for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
 def run_transcribe(
     input_path: str,
     backend: str = "auto",
@@ -1807,6 +1817,7 @@ def run_transcribe(
     speaker_roster: List[str] | None = None,
     vocabulary_path: str | None = None,
     asr_python: str | None = None,
+    receipt_outbox: Path | None = None,
 ) -> None:
     if not math.isfinite(multitrack_pause_threshold) or multitrack_pause_threshold <= 0:
         raise ValueError("multitrack_pause_threshold must be finite and greater than zero")
@@ -1845,6 +1856,18 @@ def run_transcribe(
             os.getenv("HF_HOME"),
             os.getenv("HUGGINGFACE_HUB_CACHE"),
         )
+
+    source = Path(input_path).expanduser()
+    destination = (
+        postprocess_config.summary_ready if receipt_outbox and postprocess_config else None
+    )
+    recording_id = ""
+    if destination and source.suffix.lower() == ".zip":
+        recording_id = _load_craig_input_metadata(input_path).get("recording_id", "")
+        if re.fullmatch(r"[A-Za-z0-9]+", recording_id):
+            audio_sha256 = _archive_sha256(source)
+        else:
+            recording_id = ""
 
     files, tmp_root = gather_inputs(input_path)
     # Resolve track identity before choosing a backend. Qwen is only automatic for
@@ -2665,12 +2688,34 @@ def run_transcribe(
     # Clean up extracted ZIP contents before any downstream processing.
     transcript_output_path = Path(final_out_dir) / f"{base}.txt"
     if _path_exists_with_retry(transcript_output_path):
-        _write_transcription_completion_marker(
+        marker = _write_transcription_completion_marker(
             transcript_output_path,
             input_path=input_path,
             status="completed",
             extra_metadata=craig_input_metadata,
         )
+        if destination and receipt_outbox and recording_id:
+            transcript = transcript_output_path.read_bytes()
+            if (
+                recording_id == marker.get("recording_id")
+                and _archive_sha256(source) == audio_sha256
+                and transcript.strip()
+                and any(text.strip() for _, _, text in consolidated_pairs)
+            ):
+                payload = {
+                    "recording_id": recording_id,
+                    "status": "transcribed",
+                    "completed_at": marker["generated_at"],
+                    "audio_sha256": audio_sha256,
+                    "transcript_sha256": hashlib.sha256(transcript).hexdigest(),
+                    "transcript_bytes": len(transcript),
+                }
+                _atomic_write_text(
+                    receipt_outbox / f"{recording_id}.transcribed.json", json.dumps(payload)
+                )
+                deliver_transcription_receipts(receipt_outbox, destination)
+            else:
+                logger.warning("Withholding Craig receipt: input changed or transcript empty.")
     else:
         logger.warning("Transcript output missing after save_outputs: %s", transcript_output_path)
 
@@ -2985,7 +3030,7 @@ def _write_transcription_completion_marker(
     input_path: str,
     status: str = "completed",
     extra_metadata: dict[str, str] | None = None,
-) -> None:
+) -> dict[str, str]:
     marker_path = _transcription_completion_marker_path(transcript_path)
     metadata = {
         "status": status,
@@ -2996,6 +3041,7 @@ def _write_transcription_completion_marker(
     if extra_metadata:
         metadata.update(extra_metadata)
     _atomic_write_text(marker_path, json.dumps(metadata, indent=2) + "\n")
+    return metadata
 
 
 def _transcription_marker_status(transcript_path: Path) -> str | None:
@@ -3148,9 +3194,17 @@ def watch_and_transcribe(
     logger = logging.getLogger("transcriber")
     interval = int(getattr(args, "watch_interval", 10))
     stability = int(getattr(args, "watch_stability", 5))
+    outbox = cfg.get("watch_transcription_outbox") if isinstance(cfg, dict) else None
+    receipt_outbox = Path(outbox).expanduser() if outbox else None
+    if receipt_outbox and not (postprocess_config and postprocess_config.summary_ready):
+        raise ValueError("watch_transcription_outbox requires postprocess.summary_ready")
+    retry_at = 0.0
 
     try:
         while True:
+            if receipt_outbox and time.monotonic() >= retry_at:
+                deliver_transcription_receipts(receipt_outbox, postprocess_config.summary_ready)
+                retry_at = time.monotonic() + 60
             if isinstance(cfg, dict):
                 cfg_watch_input = cfg.get("watch_input")
                 cfg_input = cfg.get("input")
@@ -3298,6 +3352,7 @@ def watch_and_transcribe(
                                 ),
                                 speaker_bank_config=speaker_bank_config,
                                 postprocess_config=postprocess_config,
+                                receipt_outbox=receipt_outbox,
                             )
                         archived_paths = _archive_processed_watch_input(f, root)
                         if archived_paths:

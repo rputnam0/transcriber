@@ -1454,6 +1454,23 @@ def _write_state_receipt_payload(
     os.replace(temp_receipt, state_dir / receipt_name)
 
 
+def deliver_transcription_receipts(outbox: Path, destination: SummaryReadyConfig) -> None:
+    """Forward completed transcripts independently of any later summary or archive work."""
+    for path in outbox.glob("*.transcribed.json"):
+        try:
+            payload = json.loads(path.read_text(encoding="utf-8"))
+            if (
+                not re.fullmatch(r"[A-Za-z0-9]+\.transcribed\.json", path.name)
+                or not isinstance(payload, dict)
+                or payload.get("recording_id") != path.name.split(".")[0]
+            ):
+                raise ValueError("Invalid transcription receipt")
+            _write_state_receipt_payload(destination, receipt_name=path.name, payload=payload)
+            path.unlink()
+        except (ValueError, OSError, subprocess.SubprocessError) as exc:
+            logger.warning("Craig receipt still queued (%s)", type(exc).__name__)
+
+
 def _safe_drivefs_name(value: str, *, fallback: str) -> str:
     cleaned = re.sub(r'[\\/:*?"<>|]+', " ", value).strip().rstrip(".")
     return cleaned or fallback
