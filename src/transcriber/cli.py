@@ -22,7 +22,13 @@ from tqdm import tqdm
 
 from .audio import cleanup_tmp, gather_inputs, is_audio_file, load_audio_mono
 from .audio_augment import AudioAugmentationConfig, build_waveform_augmenter
-from .consolidate import consolidate, save_outputs, choose_speaker
+from .consolidate import (
+    consolidate,
+    save_outputs,
+    choose_speaker,
+    split_multitrack_segments,
+    check_speaker_roster,
+)
 from .postprocess import (
     PostProcessConfig,
     SplitSessionPendingError,
@@ -226,10 +232,6 @@ def _is_apple_silicon() -> bool:
     return sys.platform == "darwin" and platform.machine().lower() in {"arm64", "aarch64"}
 
 
-def _supports_parakeet_cpu_runtime() -> bool:
-    return _is_apple_silicon() or sys.platform == "linux"
-
-
 def _resolve_backend_choice(
     backend: str,
     *,
@@ -240,25 +242,29 @@ def _resolve_backend_choice(
     single_file_speaker: str | None,
     device: str | None,
     speaker_bank_config: SpeakerBankConfig | None,
+    mapping_covers_all: bool = False,
 ) -> str:
     requested = (backend or "auto").lower()
     if requested != "auto":
         return requested
 
     explicit_multi_speaker = min_speakers is not None or max_speakers is not None
-    multi_track_zip_input = tmp_root is not None and len(files) > 1
-    speaker_aware_run = bool(
-        speaker_bank_config and speaker_bank_config.enabled and not single_file_speaker
-    )
+    speaker_aware_run = bool(speaker_bank_config and speaker_bank_config.enabled)
 
     if explicit_multi_speaker or speaker_aware_run:
         return "faster"
 
-    if device == "cuda":
+    if device in {"cuda", "cpu"}:
         return "faster"
 
-    if _supports_parakeet_cpu_runtime() and (multi_track_zip_input or bool(single_file_speaker)):
-        return "parakeet"
+    known_tracks = (tmp_root is not None and len(files) > 1) or (
+        bool(single_file_speaker) and len(files) == 1
+    )
+    if _is_apple_silicon() and (known_tracks or mapping_covers_all):
+        return "qwen"
+
+    if len(files) > 1:
+        return "mlx-whisper" if _is_apple_silicon() else "faster"
 
     return "faster"
 
@@ -307,12 +313,17 @@ def _apply_config_defaults(ap: argparse.ArgumentParser, cfg: Dict) -> None:
     defaults: Dict[str, object] = {}
     key_map = {
         "backend": "backend",
+        "vocabulary": "vocabulary",
+        "asr_python": "asr_python",
         "model": "model",
         "compute_type": "compute_type",
         "batch_size": "batch_size",
         "output_dir": "output_dir",
         "non_session_output_dir": "non_session_output_dir",
         "speaker_mapping": "speaker_mapping",
+        "multitrack_sentence_level": "multitrack_sentence_level",
+        "multitrack_pause_threshold": "multitrack_pause_threshold",
+        "speaker_roster": "speaker_roster",
         "min_speakers": "min_speakers",
         "max_speakers": "max_speakers",
         "cache_root": "cache_root",
@@ -1635,7 +1646,13 @@ def run_speaker_bank_training(
         added = 0
         speaker_counts: Dict[str, int] = defaultdict(int)
         for diar_label, vec in embeddings.items():
-            target_speaker, _ = choose_speaker(diar_label, mapping_pre, return_match=True)
+            target_speaker, diar_label_matched = choose_speaker(
+                diar_label,
+                mapping_pre,
+                return_match=True,
+            )
+            if not diar_label_matched:
+                target_speaker = label
             vector = np.asarray(vec, dtype=np.float32)
             speaker_bank.extend(
                 [
@@ -1795,8 +1812,15 @@ def run_transcribe(
     device: str | None = None,
     speaker_bank_config: SpeakerBankConfig | None = None,
     postprocess_config: PostProcessConfig | None = None,
+    multitrack_sentence_level: bool = True,
+    multitrack_pause_threshold: float = 0.8,
+    speaker_roster: List[str] | None = None,
+    vocabulary_path: str | None = None,
+    asr_python: str | None = None,
     receipt_outbox: Path | None = None,
 ) -> None:
+    if not math.isfinite(multitrack_pause_threshold) or multitrack_pause_threshold <= 0:
+        raise ValueError("multitrack_pause_threshold must be finite and greater than zero")
     # Ensure cuDNN/cuBLAS split libraries are visible to the loader
     _ensure_cuda_libs_on_path()
     _preload_cudnn_libs()
@@ -1846,6 +1870,28 @@ def run_transcribe(
             recording_id = ""
 
     files, tmp_root = gather_inputs(input_path)
+    # Resolve track identity before choosing a backend. Qwen is only automatic for
+    # inputs whose speaker is known from the archive, mapping, or explicit label.
+    try:
+        mapping_pre = _load_yaml_or_json(speaker_mapping_path)
+    except BaseException as exc:  # noqa: PIE786
+        logging.getLogger("transcriber").error(
+            "Failed to load speaker mapping %s: %s (continuing without mapping)",
+            speaker_mapping_path,
+            exc,
+        )
+        mapping_pre = {}
+    file_labels: Dict[str, str] = {}
+    mapping_hits: Dict[str, bool] = {}
+    for f in files:
+        if mapping_pre:
+            label, matched = choose_speaker(f, mapping_pre, return_match=True)
+            file_labels[f] = label
+            mapping_hits[f] = matched
+        else:
+            file_labels[f] = Path(f).stem
+            mapping_hits[f] = False
+    mapping_covers_all = bool(mapping_pre) and bool(files) and all(mapping_hits.values())
     resolved_backend = _resolve_backend_choice(
         backend,
         files=files,
@@ -1855,10 +1901,17 @@ def run_transcribe(
         single_file_speaker=single_file_speaker,
         device=device,
         speaker_bank_config=speaker_bank_config,
+        mapping_covers_all=mapping_covers_all,
     )
     if resolved_backend != backend:
         logger.info("Resolved backend=%s to backend=%s for this run.", backend, resolved_backend)
     backend = resolved_backend
+    if backend == "qwen" and speaker_bank_config and speaker_bank_config.enabled:
+        cleanup_tmp(tmp_root)
+        raise ValueError("Qwen isolated tracks require speaker_bank.enabled: false")
+    if vocabulary_path and backend != "qwen":
+        cleanup_tmp(tmp_root)
+        raise ValueError("--vocabulary currently requires --backend qwen")
     if not files:
         raise SystemExit(f"No audio files found in: {input_path}")
 
@@ -1874,28 +1927,6 @@ def run_transcribe(
         model_cache_dir = str(root_path / "models")
     else:
         model_cache_dir = None
-
-    # Preload mapping early so we can show friendly labels during progress
-    try:
-        mapping_pre = _load_yaml_or_json(speaker_mapping_path)
-    except BaseException as exc:  # noqa: PIE786
-        logging.getLogger("transcriber").error(
-            "Failed to load speaker mapping %s: %s (continuing without mapping)",
-            speaker_mapping_path,
-            exc,
-        )
-        mapping_pre = {}
-    file_labels: Dict[str, str] = {}
-    mapping_hits: Dict[str, bool] = {}
-    if mapping_pre:
-        for f in files:
-            label, matched = choose_speaker(f, mapping_pre, return_match=True)
-            file_labels[f] = label
-            mapping_hits[f] = matched
-    else:
-        for f in files:
-            file_labels[f] = Path(f).stem
-            mapping_hits[f] = False
 
     speaker_bank: Optional[SpeakerBank] = None
     speaker_bank_summary: Dict[str, object] = {}
@@ -2067,39 +2098,114 @@ def run_transcribe(
             len(bank_info.get("speakers", [])),
         )
 
-    if backend == "parakeet":
-        logger.info("Using parakeet-mlx backend.")
-        from .parakeet_backend import (
-            load_model as parakeet_load,
-            resolve_model_name as parakeet_resolve_model_name,
-            transcribe_file as parakeet_transcribe,
+    # CUDA is never chosen automatically: it is a different checkpoint and runtime.
+    qwen_runtime = None
+    if backend == "qwen" and device == "cuda":
+        qwen_runtime = "cuda"
+    elif backend == "qwen" and _is_apple_silicon() and device in {None, "auto"}:
+        qwen_runtime = "mlx"
+    if backend == "qwen":
+        from .qwen_backend import transcribe_files
+        from .vocabulary import load_vocabulary
+
+        try:
+            if qwen_runtime is None:
+                raise ValueError(
+                    "Qwen runs through MLX with --device auto on Apple Silicon, "
+                    "or through PyTorch with --device cuda"
+                )
+            if min_speakers is not None or max_speakers is not None or speaker_bank:
+                raise ValueError(
+                    "Qwen isolated tracks use file identity, not diarization/speaker bank"
+                )
+            known_tracks = (
+                (tmp_root is not None and len(files) > 1)
+                or (bool(single_file_speaker) and len(files) == 1)
+                or mapping_covers_all
+            )
+            if not known_tracks:
+                raise ValueError(
+                    "Qwen requires a multitrack ZIP, a complete --speaker-mapping, "
+                    "or --single-file-speaker for a verified single-speaker recording"
+                )
+            vocabulary = load_vocabulary(vocabulary_path)
+            decoded = transcribe_files(
+                files,
+                vocabulary=vocabulary,
+                python=asr_python,
+                model=model_name,
+                cache_root=hf_cache_root,
+                work_dir=Path(output_dir) / ".qwen",
+                local_files_only=local_files_only,
+                runtime=qwen_runtime,
+            )
+            if len(decoded) != len(files):
+                raise ValueError("Qwen returned an incomplete set of tracks")
+            for filename, segments in zip(files, decoded):
+                for segment in segments:
+                    _set_segment_speaker_label(segment, file_labels[filename])
+            per_file_segments.extend(zip(files, decoded))
+        except BaseException:
+            cleanup_tmp(tmp_root)
+            raise
+    elif backend in {"parakeet", "mlx-whisper"}:
+        logger.info("Using %s local backend.", backend)
+        from .diarization import (
+            extract_embeddings_for_segments as diar_extract_embeddings_for_segments,
+        )
+        from .transcript_pipeline import asr_result_from_segments, diarize_asr_result
+
+        if backend == "parakeet":
+            from .parakeet_backend import (
+                load_model as local_load,
+                resolve_model_name as local_resolve,
+                transcribe_file as local_transcribe,
+            )
+        else:
+            from .mlx_whisper_backend import resolve_model_name as local_resolve
+            from .mlx_whisper_backend import transcribe_file as whisper_transcribe
+
+            def local_load(name, **kwargs):
+                return {"model_name": name, **kwargs}
+
+            def local_transcribe(path, model, *, batch_size):
+                options = {k: v for k, v in model.items() if k != "device"}
+                options["join_segments"] = len(files) > 1 and multitrack_sentence_level
+                return whisper_transcribe(path, **options)
+
+        extract_embeddings_for_segments_fn = diar_extract_embeddings_for_segments
+        hf_token = (
+            os.getenv("HUGGING_FACE_HUB_TOKEN")
+            or os.getenv("HF_TOKEN")
+            or os.getenv("HUGGINGFACE_TOKEN")
+        )
+        # MLX handles ASR on Apple Silicon; pyannote and the bank share a CPU embedder.
+        speaker_bank_embed_device = "cpu" if pyannote_on_cpu or device != "cuda" else "cuda"
+        mapping_covers_all = bool(mapping_pre) and all(mapping_hits.get(f, False) for f in files)
+        diarization_forced = min_speakers is not None or max_speakers is not None
+        multi_track_zip = tmp_root is not None and len(files) > 1
+        known_single_speaker = bool(single_file_speaker) and len(files) == 1
+        enable_diarization = diarization_forced or not (
+            multi_track_zip or mapping_covers_all or known_single_speaker
         )
 
-        if min_speakers is not None or max_speakers is not None:
+        local_model_name = local_resolve(model_name)
+        if local_model_name != model_name:
             logger.warning(
-                "Parakeet backend does not support diarization; ignoring min/max speaker hints."
-            )
-        if pyannote_on_cpu:
-            logger.warning(
-                "Parakeet backend does not use direct pyannote controls; ignoring --pyannote-on-cpu."
-            )
-
-        parakeet_model_name = parakeet_resolve_model_name(model_name)
-        if parakeet_model_name != model_name:
-            logger.warning(
-                "Parakeet backend remapped model=%s to %s.",
+                "Local backend remapped model=%s to %s.",
                 model_name,
-                parakeet_model_name,
+                local_model_name,
             )
 
         logger.warning(
-            "ASR Backend (parakeet): model=%s compute=%s device=%s",
-            parakeet_model_name,
+            "ASR Backend (%s): model=%s compute=%s device=%s",
+            backend,
+            local_model_name,
             compute_type,
             device or "auto",
         )
-        model = parakeet_load(
-            parakeet_model_name,
+        model = local_load(
+            local_model_name,
             compute_type=compute_type,
             device=device or "auto",
             download_root=hf_cache_root,
@@ -2109,7 +2215,7 @@ def run_transcribe(
         iter_files = (
             tqdm(
                 files,
-                desc="Transcribing (parakeet)",
+                desc=f"Transcribing ({backend})",
                 unit="file",
                 bar_format="{l_bar}{bar} | ETA: {remaining} | {n_fmt}/{total_fmt}",
                 dynamic_ncols=True,
@@ -2125,11 +2231,34 @@ def run_transcribe(
                 from tqdm import tqdm as _tqdm
 
                 with _tqdm(total=1, desc=f"{label}", leave=False, unit="phase") as pbar:
-                    segs = parakeet_transcribe(f, model, batch_size=batch_size)
+                    segs = local_transcribe(f, model, batch_size=batch_size)
                     pbar.update(1)
                     pbar.set_postfix_str("asr")
             else:
-                segs = parakeet_transcribe(f, model, batch_size=batch_size)
+                segs = local_transcribe(f, model, batch_size=batch_size)
+            result = diarize_asr_result(
+                f,
+                asr_result_from_segments(segs),
+                hf_token=hf_token,
+                min_speakers=min_speakers,
+                max_speakers=max_speakers,
+                pyannote_on_cpu=pyannote_on_cpu,
+                diarization_model_name=diarization_model
+                or (speaker_bank_config.diarization_model if speaker_bank_config else None),
+                force_device=speaker_bank_embed_device,
+                quiet=quiet,
+                enable_diarization=enable_diarization,
+            )
+            segs = result.segments
+            if speaker_bank and speaker_bank_config and speaker_bank_config.use_existing:
+                summary = _apply_speaker_bank(segs, result.speaker_embeddings, f)
+                speaker_bank_debug_by_file[f] = summary
+                if speaker_bank_summary is not None:
+                    speaker_bank_summary["files"][Path(f).name] = summary
+            if result.diarization_segments:
+                diar_by_file[f] = result.diarization_segments
+            if result.exclusive_diarization_segments:
+                exclusive_diar_by_file[f] = result.exclusive_diarization_segments
             dur = int(time.time() - start_ts)
             logger.warning("Finished: %s in %ds (segments=%d)", Path(f).name, dur, len(segs))
             per_file_segments.append((f, segs))
@@ -2250,7 +2379,19 @@ def run_transcribe(
                 "matches": {},
                 "segment_counts": {"matched": 0, "unknown": 0},
             }
-            if result.speaker_embeddings:
+            segment_labels_available = any(
+                segment.get("speaker_raw") or segment.get("speaker") for segment in segs
+            )
+            should_apply_speaker_bank = bool(
+                speaker_bank
+                and speaker_bank_config
+                and speaker_bank_config.use_existing
+                and (
+                    result.speaker_embeddings
+                    or (speaker_bank_config.match_per_segment and segment_labels_available)
+                )
+            )
+            if should_apply_speaker_bank:
                 bank_summary = _apply_speaker_bank(segs, result.speaker_embeddings, f)
                 summary.update(bank_summary)
             speaker_bank_debug_by_file[f] = summary
@@ -2462,7 +2603,13 @@ def run_transcribe(
                         _set_segment_speaker_label(s, single_file_speaker)
                 per_file_segments[i] = (fname, segs)
 
-    consolidated_pairs = consolidate(per_file_segments)
+    per_file_segments = split_multitrack_segments(
+        per_file_segments,
+        sentence_level=multitrack_sentence_level,
+        pause_threshold=multitrack_pause_threshold,
+    )
+    consolidated_pairs = consolidate(per_file_segments, sentence_level=False)
+    check_speaker_roster(consolidated_pairs, speaker_roster)
 
     base = Path(input_path).stem
     effective_output_dir = _effective_output_dir_for_input(
@@ -2473,6 +2620,34 @@ def run_transcribe(
 
     transcript_output_path = Path(effective_output_dir) / f"{base}.txt"
     craig_input_metadata = _load_craig_input_metadata(input_path)
+    craig_input_metadata.update(
+        asr_backend=backend,
+        asr_requested_model=model_name,
+        asr_model=(
+            local_model_name if backend in {"parakeet", "mlx-whisper"} else model_name
+        ),
+        asr_compute_type=(fw_compute if backend == "faster" else compute_type),
+    )
+    if backend == "mlx-whisper":
+        from .mlx_whisper_backend import DEFAULT_MODEL, DEFAULT_REVISION
+
+        if local_model_name == DEFAULT_MODEL:
+            craig_input_metadata["asr_model_revision"] = DEFAULT_REVISION
+    elif backend == "qwen":
+        from .qwen_backend import RUNTIMES, resolve_model
+
+        pinned = RUNTIMES[qwen_runtime]
+        model, revision = resolve_model(model_name, qwen_runtime)
+        craig_input_metadata.update(
+            asr_model=model,
+            asr_runtime=qwen_runtime,
+            asr_aligner=pinned["aligner"],
+            asr_aligner_revision=pinned["aligner_revision"],
+        )
+        if qwen_runtime == "cuda":
+            craig_input_metadata["asr_compute_type"] = "bfloat16"
+        if revision:
+            craig_input_metadata["asr_model_revision"] = revision
     _write_transcription_completion_marker(
         transcript_output_path,
         input_path=input_path,
@@ -3143,7 +3318,12 @@ def watch_and_transcribe(
                         else:
                             run_transcribe(
                                 input_path=f,
+                                multitrack_sentence_level=args.multitrack_sentence_level,
+                                multitrack_pause_threshold=args.multitrack_pause_threshold,
+                                speaker_roster=args.speaker_roster,
                                 backend=args.backend,
+                                vocabulary_path=getattr(args, "vocabulary", None),
+                                asr_python=getattr(args, "asr_python", None),
                                 model_name=args.model,
                                 compute_type=args.compute_type,
                                 batch_size=args.batch_size,
@@ -3226,7 +3406,11 @@ def main():
         description="Transcription with ASR, diarization, and speaker naming"
     )
     ap.add_argument("input", nargs="?", help="Path to audio file, directory, or .zip of audios")
-    ap.add_argument("--backend", choices=["auto", "faster", "parakeet"], default="auto")
+    ap.add_argument(
+        "--backend", choices=["auto", "faster", "parakeet", "mlx-whisper", "qwen"], default="auto"
+    )
+    ap.add_argument("--vocabulary", help="Canonical campaign.json or JSON word bank (Qwen)")
+    ap.add_argument("--asr-python", help="Isolated MLX Python interpreter for Qwen")
     ap.add_argument(
         "--device",
         choices=["auto", "cuda", "cpu"],
@@ -3279,6 +3463,14 @@ def main():
         dest="speaker_mapping",
         help="YAML/JSON mapping of speaker IDs -> names",
     )
+    ap.add_argument(
+        "--multitrack-sentence-level",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Split multitrack timed words into sentence/pause lines (default: enabled)",
+    )
+    ap.add_argument("--multitrack-pause-threshold", type=float, default=0.8)
+    ap.add_argument("--speaker-roster", nargs="+", help="Allowed output display names")
     ap.add_argument("--min-speakers", type=int)
     ap.add_argument("--max-speakers", type=int)
     ap.add_argument("--no-srt", action="store_true", help="Don't write combined SRT")
@@ -3614,7 +3806,12 @@ def main():
 
     run_transcribe(
         input_path=effective_input,
+        multitrack_sentence_level=args.multitrack_sentence_level,
+        multitrack_pause_threshold=args.multitrack_pause_threshold,
+        speaker_roster=args.speaker_roster,
         backend=args.backend,
+        vocabulary_path=args.vocabulary,
+        asr_python=args.asr_python,
         model_name=args.model,
         compute_type=args.compute_type,
         batch_size=args.batch_size,
