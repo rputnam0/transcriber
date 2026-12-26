@@ -84,7 +84,7 @@ uv run transcribe /path/to/Session_32.zip \
   --speaker-mapping /path/to/speaker_mapping.yaml
 ```
 
-On Apple Silicon, `backend: auto` now selects Qwen for multitrack ZIPs, mapped
+On Apple Silicon and CUDA, `backend: auto` selects Qwen for multitrack ZIPs, mapped
 directories, and recordings with `--single-file-speaker`. An explicit `qwen` or
 this config also selects it. Unmapped directories and mixed recordings retain their
 other backends. Qwen processes chunks sequentially; the ordinary `--batch-size`
@@ -96,7 +96,8 @@ The same chunking, vocabulary, alignment and export run on Linux with an NVIDIA 
 through the official `Qwen/Qwen3-ASR-1.7B` and `Qwen/Qwen3-ForcedAligner-0.6B`
 checkpoints (bfloat16, pinned revisions) and the `qwen-asr` package. The decoder
 prompt is built exactly as mlx-audio builds it, so both runtimes receive the same
-request. CUDA is never selected automatically: pass `--backend qwen --device cuda`.
+request. For isolated tracks the CLI detects CUDA with `--device auto`, or you can
+require it with `--device cuda`. Select `--backend faster` to use Whisper instead.
 The completion record names the runtime (`asr_runtime: cuda`), model, revision and
 aligner, and the chunk cache provenance records torch, CUDA and `qwen-asr` versions.
 

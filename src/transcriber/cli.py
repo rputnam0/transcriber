@@ -232,6 +232,18 @@ def _is_apple_silicon() -> bool:
     return sys.platform == "darwin" and platform.machine().lower() in {"arm64", "aarch64"}
 
 
+def _qwen_runtime(device: str | None) -> str | None:
+    if device == "cuda":
+        return "cuda"
+    if device not in {None, "auto"}:
+        return None
+    if _is_apple_silicon():
+        return "mlx"
+    from .diarization import _detect_device
+
+    return "cuda" if _detect_device() == "cuda" else None
+
+
 def _resolve_backend_choice(
     backend: str,
     *,
@@ -251,19 +263,16 @@ def _resolve_backend_choice(
     explicit_multi_speaker = min_speakers is not None or max_speakers is not None
     speaker_aware_run = bool(speaker_bank_config and speaker_bank_config.enabled)
 
-    if explicit_multi_speaker or speaker_aware_run:
-        return "faster"
-
-    if device in {"cuda", "cpu"}:
+    if explicit_multi_speaker or speaker_aware_run or device == "cpu":
         return "faster"
 
     known_tracks = (tmp_root is not None and len(files) > 1) or (
         bool(single_file_speaker) and len(files) == 1
     )
-    if _is_apple_silicon() and (known_tracks or mapping_covers_all):
+    if (known_tracks or mapping_covers_all) and _qwen_runtime(device):
         return "qwen"
 
-    if len(files) > 1:
+    if len(files) > 1 and device != "cuda":
         return "mlx-whisper" if _is_apple_silicon() else "faster"
 
     return "faster"
@@ -2098,12 +2107,7 @@ def run_transcribe(
             len(bank_info.get("speakers", [])),
         )
 
-    # CUDA is never chosen automatically: it is a different checkpoint and runtime.
-    qwen_runtime = None
-    if backend == "qwen" and device == "cuda":
-        qwen_runtime = "cuda"
-    elif backend == "qwen" and _is_apple_silicon() and device in {None, "auto"}:
-        qwen_runtime = "mlx"
+    qwen_runtime = _qwen_runtime(device) if backend == "qwen" else None
     if backend == "qwen":
         from .qwen_backend import transcribe_files
         from .vocabulary import load_vocabulary
@@ -2623,9 +2627,7 @@ def run_transcribe(
     craig_input_metadata.update(
         asr_backend=backend,
         asr_requested_model=model_name,
-        asr_model=(
-            local_model_name if backend in {"parakeet", "mlx-whisper"} else model_name
-        ),
+        asr_model=(local_model_name if backend in {"parakeet", "mlx-whisper"} else model_name),
         asr_compute_type=(fw_compute if backend == "faster" else compute_type),
     )
     if backend == "mlx-whisper":

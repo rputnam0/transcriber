@@ -182,6 +182,7 @@ def test_complete_hint_echo_is_retried_without_hints(tmp_path, prefix):
             "mlx-community/Qwen3-ASR-1.7B-bf16",
             "e1f6c266914abc5a46e8756e02580f834a6cf8a7",
         ),
+        ("auto", "cuda", "Qwen/Qwen3-ASR-1.7B", "7278e1e70fe206f11671096ffdd38061171dd6e5"),
         ("cuda", "cuda", "Qwen/Qwen3-ASR-1.7B", "7278e1e70fe206f11671096ffdd38061171dd6e5"),
     ],
 )
@@ -194,10 +195,13 @@ def test_qwen_completion_record_names_runtime(
     mapping = tmp_path / "mapping.json"
     mapping.write_text(json.dumps({"one": "Player One", "two": "Player Two"}))
     monkeypatch.setattr(cli, "gather_inputs", lambda _: (paths, None))
-    monkeypatch.setattr(cli, "_is_apple_silicon", lambda: True)
+    monkeypatch.setattr(cli, "_is_apple_silicon", lambda: runtime == "mlx")
+    monkeypatch.setattr("transcriber.diarization._detect_device", lambda: "cuda")
     monkeypatch.setattr(cli, "_ensure_cuda_libs_on_path", lambda: None)
     monkeypatch.setattr(cli, "_preload_cudnn_libs", lambda: None)
     runtimes = []
+    vocabulary = tmp_path / "vocabulary.json"
+    vocabulary.write_text('["Zariel"]')
 
     def decode(files, **kwargs):
         runtimes.append(kwargs["runtime"])
@@ -207,8 +211,8 @@ def test_qwen_completion_record_names_runtime(
     out = tmp_path / "out"
     cli.run_transcribe(
         str(tmp_path / "tracks"),
-        backend="qwen",
-        model_name="qwen",
+        backend="auto",
+        vocabulary_path=str(vocabulary),
         device=device,
         speaker_mapping_path=str(mapping),
         output_dir=str(out),
@@ -224,7 +228,7 @@ def test_qwen_completion_record_names_runtime(
     )
 
 
-def test_cuda_qwen_is_explicit_and_unavailable_elsewhere(monkeypatch, tmp_path):
+def test_cuda_auto_keeps_room_audio_separate_and_qwen_requires_gpu(monkeypatch, tmp_path):
     from transcriber import cli
 
     paths = [str(tmp_path / "one.wav"), str(tmp_path / "two.wav")]
@@ -232,19 +236,21 @@ def test_cuda_qwen_is_explicit_and_unavailable_elsewhere(monkeypatch, tmp_path):
     monkeypatch.setattr(cli, "_is_apple_silicon", lambda: False)
     monkeypatch.setattr(cli, "_ensure_cuda_libs_on_path", lambda: None)
     monkeypatch.setattr(cli, "cleanup_tmp", lambda _: None)
-    assert (
-        cli._resolve_backend_choice(
-            "auto",
-            files=paths,
-            tmp_root="/tmp/zip",
-            min_speakers=None,
-            max_speakers=None,
-            single_file_speaker=None,
-            device="cuda",
-            speaker_bank_config=None,
-        )
-        == "faster"
+    options = dict(
+        files=paths,
+        tmp_root="/tmp/zip",
+        min_speakers=None,
+        max_speakers=None,
+        single_file_speaker=None,
+        device="cuda",
+        speaker_bank_config=None,
     )
+    assert cli._resolve_backend_choice("auto", **options) == "qwen"
+    options["files"] = ["room.wav"]
+    assert cli._resolve_backend_choice("auto", **options) == "faster"
+    monkeypatch.setattr("transcriber.diarization._detect_device", lambda: "cpu")
+    options.update(device="auto", files=paths)
+    assert cli._resolve_backend_choice("auto", **options) == "faster"
     with pytest.raises(ValueError, match="--device cuda"):
         cli.run_transcribe(
             str(tmp_path / "s.zip"),

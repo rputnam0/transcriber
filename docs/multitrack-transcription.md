@@ -41,10 +41,10 @@ recordings. Map `bfschmity_0` to Kaladen Shash, correcting the old Kaladin Shash
 Roster checks identify configuration mistakes; they do not measure acoustic speaker
 accuracy or bleed between recording tracks.
 
-For Apple Silicon multitrack ZIPs and mapped directories, `backend: auto` now
-selects Qwen. The Whisper path described in this report remains available with
-`--backend mlx-whisper`; unmapped directories also use it automatically. Other
-platforms use `faster`. `--backend parakeet` explicitly selects an older recognizer.
+For multitrack ZIPs and mapped directories on Apple Silicon or CUDA, `backend: auto`
+selects Qwen. The Mac Whisper path described in this report remains available with
+`--backend mlx-whisper`. Unmapped Mac directories also use it automatically.
+Use `--backend faster` for Whisper on CUDA. `--backend parakeet` explicitly selects an older recognizer.
 The following details describe the Whisper path from the Session 4 study. Its default compute
 type is float16; MLX also accepts float32. MLX uses the Apple GPU regardless of the
 pyannote `--device cpu` setting. Its `batch_size` argument is unused: windows decode

@@ -1,7 +1,7 @@
-backend: auto  # Qwen for known Apple Silicon tracks; faster for mixes and other platforms
+backend: auto  # Qwen for isolated tracks on Apple Silicon or CUDA
 # device options: auto (default), cuda, cpu
 device: auto
-model: large-v3
+# Qwen uses its pinned 1.7B checkpoint. The faster backend defaults to large-v3.
 compute_type: float16
 batch_size: 32
 # Let the tool adjust batch size automatically when true

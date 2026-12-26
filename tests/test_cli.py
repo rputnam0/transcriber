@@ -666,4 +666,5 @@ def test_auto_backend_uses_qwen_for_known_apple_tracks_and_honors_override(monke
     assert cli._resolve_backend_choice("auto", **options) == "faster"
     options["speaker_bank_config"] = None
     options["device"] = "cuda"
-    assert cli._resolve_backend_choice("auto", **options) == "faster"
+    assert cli._resolve_backend_choice("auto", **options) == "qwen"
+    assert cli._resolve_backend_choice("faster", **options) == "faster"

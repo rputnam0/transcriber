@@ -1,6 +1,6 @@
-backend: faster
+backend: auto  # Qwen for isolated tracks on Apple Silicon or CUDA
 device: auto
-model: large-v3
+# Qwen uses its pinned 1.7B checkpoint. The faster backend defaults to large-v3.
 compute_type: float16
 batch_size: 32
 auto_batch: true

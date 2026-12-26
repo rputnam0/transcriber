@@ -1,7 +1,10 @@
 .PHONY: setup lint test run docker-build docker-run docker-run-watch
 
 HF_CACHE ?= $(HOME)/.cache/huggingface
-DEVICE ?= cuda
+DEVICE ?= auto
+BACKEND ?= auto
+RUN_ARGS = --backend $(BACKEND) --device $(DEVICE) $(if $(MODEL),--model $(MODEL)) \
+           $(if $(MIN),--min-speakers $(MIN)) $(if $(MAX),--max-speakers $(MAX))
 
 setup:
 	uv python install 3.11
@@ -14,10 +17,8 @@ lint:
 test:
 	uv run pytest -q
 
-# Local GPU run (faster-whisper + direct pyannote by default)
 run:
-	uv run transcribe $(INPUT) --model $(MODEL) --output-dir outputs --backend faster \
-	--device $(DEVICE) --min-speakers $(MIN) --max-speakers $(MAX)
+	uv run transcribe "$(INPUT)" --output-dir outputs $(RUN_ARGS)
 
 # Container build and run (GPU)
 docker-build:
@@ -31,7 +32,7 @@ docker-run:
 	  -e HF_TOKEN=$$HF_TOKEN \
 	  -w /app \
 	  transcriber:gpu \
-	  "uv run transcribe $(INPUT) --model $(MODEL) --output-dir /app/outputs --backend faster --device $(DEVICE) --min-speakers $(MIN) --max-speakers $(MAX)"
+	  "uv run transcribe '$(INPUT)' --output-dir /app/outputs $(RUN_ARGS)"
 
 docker-run-watch:
 	docker run --rm --gpus all \

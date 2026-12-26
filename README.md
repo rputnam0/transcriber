@@ -12,7 +12,7 @@ Local speech transcription for mixed recordings, isolated speaker audio, and mul
 | Input | Workflow |
 | --- | --- |
 | Isolated speaker tracks on Apple Silicon | [Qwen ASR + vocabulary](docs/mac-isolated-track-transcription.md): automatic for known speakers, aligned timestamps, and resumable chunks |
-| Isolated speaker tracks on an NVIDIA GPU | [Qwen ASR on CUDA](docs/mac-isolated-track-transcription.md#nvidia-gpu-cuda): `--backend qwen --device cuda`, same exports and chunk cache |
+| Isolated speaker tracks on an NVIDIA GPU | [Qwen ASR on CUDA](docs/mac-isolated-track-transcription.md#nvidia-gpu-cuda): automatic for known speakers on CUDA, with aligned timestamps and resumable chunks |
 | Mixed recording with enrolled voices on Apple Silicon | [Qwen ASR + trained MOSS](docs/mac-single-file-transcription.md): resumable full-recording processing, named turns, overlap handling, and an audio reader |
 | Isolated speaker recording or named multitrack stems | Regular `transcribe` CLI below; use speaker mapping for known track identities |
 | Mixed recording with generic speaker labels or a pyannote speaker bank | Regular CLI with the `faster` backend and pyannote diarization |
@@ -22,7 +22,7 @@ assets and recordings are deliberately excluded from Git. See the [documentation
 index](docs/README.md) for current instructions, release status, and historical experiments.
 
 ## Features
-- Qwen3-ASR default for known isolated tracks on Apple Silicon, with aligned word timestamps
+- Qwen3-ASR-1.7B default for known isolated tracks on Apple Silicon and CUDA, with aligned word timestamps
 - Direct pyannote `speaker-diarization-community-1` diarization with exclusive speaker turns
 - Speaker-bank labeling for recurring speakers in multi-speaker sessions
 - Legacy Parakeet backend remains available explicitly for historical comparisons
@@ -31,7 +31,7 @@ index](docs/README.md) for current instructions, release status, and historical 
 
 ## Requirements
 - Python 3.11, FFmpeg
-- `uv sync` installs the regular CLI and its platform-specific dependencies. The Qwen MLX runtime uses a separate environment; see the [Mac guide](docs/mac-isolated-track-transcription.md).
+- `uv sync` installs the regular CLI and its platform-specific dependencies. Install the separate Qwen runtime for [Apple Silicon](docs/mac-isolated-track-transcription.md) or [CUDA](docs/mac-isolated-track-transcription.md#nvidia-gpu-cuda).
 - `HF_TOKEN` is required for gated pyannote models such as `pyannote/speaker-diarization-community-1`.
 
 ## Install & Run
@@ -48,8 +48,8 @@ index](docs/README.md) for current instructions, release status, and historical 
 - `--device cpu` forces CPU. Use `--pyannote-on-cpu` when you want diarization and speaker embeddings to stay on CPU as well.
 
 ## Platform Notes
-- `backend: auto` selects Qwen for verified isolated tracks on Apple Silicon: multitrack ZIPs, mapped directories, or `--single-file-speaker`. It selects `faster` for speaker-aware mixes, explicit CPU/CUDA runs, and non-Mac platforms. Unmapped Mac directories retain `mlx-whisper`.
-- Windows and Linux stay on `faster` under `auto`.
+- With `backend: auto`, multitrack ZIPs, fully mapped inputs and a single file with `--single-file-speaker` use Qwen on Apple Silicon or CUDA. The CLI detects CUDA when `device: auto` is set. Use `--backend faster` to choose Whisper explicitly.
+- CPU runs, unidentified single files, speaker-count constraints and speaker-bank runs retain `faster`. Unmapped Mac directories retain `mlx-whisper`.
 - Linux x86_64 / WSL2: `uv sync` installs the GPU-enabled Torch and ONNX Runtime stack used by the `faster` backend.
 - Apple Silicon: `uv sync` installs CPU-safe dependencies, `mlx-whisper`, and `parakeet-mlx`. MLX ASR uses the Apple GPU; `--device cpu` controls pyannote for that path.
 - The CLI still auto-preloads pip-installed cuDNN/cuBLAS split libraries on Linux, so most users do not need extra `LD_LIBRARY_PATH` setup.
@@ -57,7 +57,7 @@ index](docs/README.md) for current instructions, release status, and historical 
 ## CLI (Synopsis)
 - `uv run transcribe INPUT [--backend auto|qwen|faster|mlx-whisper|parakeet] [options]`
 - Common options: `--model large-v3` `--compute-type float16|int8_float16` `--device auto|cuda|cpu` `--batch-size N` `--auto-batch/--no-auto-batch` `--speaker-mapping PATH` `--min-speakers/--max-speakers` `--output-dir outputs` `--cache-root PATH|--cache-mode home|repo|env` `--local-files-only` `--log-level INFO|WARNING` `--config PATH`
-- `auto` is the default runtime backend. Qwen needs the separate `.venv-qwen` runtime on Apple Silicon; `--backend mlx-whisper` explicitly retains the earlier multitrack recognizer.
+- `auto` is the default runtime backend. If the selected Qwen runtime is missing, the CLI reports the setup error. Use `--backend mlx-whisper` for the earlier Mac multitrack recognizer.
 
 ## Configuration
 Auto‑discovery: `--config`, `TRANSCRIBER_CONFIG`, `./transcriber.yaml|.json`, `./config/…`, `~/.config/transcriber/config.yaml|.json`. See `config/transcriber.example.yaml`.
